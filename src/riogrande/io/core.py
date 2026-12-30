@@ -605,10 +605,14 @@ def compress_tif(source, output: str | None = None, compression: str | None = 'l
         overwrite = True
         output = output_filename(source, 'tmp')
 
-    with rio.Env():
+    with rio.Env(GDAL_TIFF_INTERNAL_MASK=True):
         with rio.open(source) as src:
             profile = src.profile
             profile.update(compress=compression)
+            has_internal_mask = any(
+                rio.enums.MaskFlags.per_dataset in flags
+                for flags in src.mask_flag_enums
+            )
 
             with rio.open(output, 'w', **profile) as dst:
                 _set_tags(src=dst, bidx=None, **_get_tags(src=src, bidx=None))
@@ -620,6 +624,9 @@ def compress_tif(source, output: str | None = None, compression: str | None = 'l
                     _set_tags(dst, bidx=i, **tags)
                     band_names = src.descriptions[(i - 1)]
                     dst.set_band_description(i, band_names)
+                if has_internal_mask:
+                    for ji, window in src.block_windows(1):
+                        dst.write_mask(src.dataset_mask(window=window), window=window)
     if overwrite:
         os.remove(source)
         os.rename(src=output, dst=source)

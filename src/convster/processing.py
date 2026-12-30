@@ -33,14 +33,50 @@ import warnings
 
 import numpy as np
 from numpy.typing import NDArray
+from scipy.ndimage import distance_transform_edt
 from scipy.stats import entropy
 from skimage.filters import gaussian
+from skimage.util import img_as_float
 
-from riogrande.helper import dtype_range, convert_to_dtype
+from riogrande.helper import dtype_range, convert_to_dtype, view_to_window
 from riogrande.io import Source, Band, load_block
 from riogrande.prepare import get_view, relative_view
 
 from .filters import bpgaussian
+
+
+NODATA_HANDLING_MODES = ("infection", "ignore", "fading", "inpainting")
+
+
+def _normalize_nodata_handling(nodata_handling: str | None) -> str | None:
+    """Validate and normalize a ``nodata_handling`` strategy name."""
+    if nodata_handling is None:
+        return None
+    if not isinstance(nodata_handling, str):
+        raise ValueError(
+            f"Invalid nodata_handling={nodata_handling!r}. "
+            f"Expected one of {NODATA_HANDLING_MODES} or None."
+        )
+    mode = nodata_handling.strip().lower()
+    if mode not in NODATA_HANDLING_MODES:
+        raise ValueError(
+            f"Unknown nodata_handling={nodata_handling!r}. "
+            f"Supported options are {NODATA_HANDLING_MODES}."
+        )
+    return mode
+
+
+def _inpaint_nodata(data: NDArray, missing_mask: NDArray) -> NDArray:
+    """Fill missing cells via Euclidean nearest-valid-neighbor extrapolation.
+
+    Uses :func:`scipy.ndimage.distance_transform_edt` to assign each masked
+    pixel the value of its closest valid neighbor in O(N) time while strictly
+    preserving the valid data range.
+    """
+    if not np.any(missing_mask) or np.all(missing_mask):
+        return data.copy()
+    _, indices = distance_transform_edt(missing_mask, return_indices=True)
+    return data[tuple(indices)]
 
 
 def select_category(data: NDArray, category: int | list[int],
@@ -716,7 +752,10 @@ def _filter_data(data: NDArray,
                  filter_params: dict | None = None,
                  as_dtype: type | str | None = None,
                  output_range: tuple | None = None,
-                 ) -> NDArray:
+                 nodata_handling: str | None = None,
+                 nodata_mask: NDArray | None = None,
+                 return_mask: bool = False,
+                 ) -> NDArray | tuple[NDArray, NDArray]:
     """
     Apply a filter to a 2D NumPy array with optional NaN handling, type conversion,
     and output rescaling.
@@ -727,6 +766,7 @@ def _filter_data(data: NDArray,
         A 2D numpy array to be filtered.
     replace_nan_with : int or float or None
         Value to replace NaNs in `data`. If None, NaNs remain unchanged.
+        Cannot be combined with ``nodata_handling``.
     img_filter : Callable or None
         Filter function to apply to the array (e.g., `skimage.filters.gaussian`).
     filter_output_range : tuple or None
@@ -738,11 +778,36 @@ def _filter_data(data: NDArray,
     output_range : tuple or None
         Target range to rescale the filtered data into. Useful to map the data to [0, 1]
         or any custom range.
+    nodata_handling : {'infection', 'ignore', 'fading', 'inpainting'} or None, optional
+        Strategy for handling missing (masked or NaN) pixels during filtering:
+
+        - ``'infection'``: keep missing pixels as ``np.nan`` so the filter kernel
+          propagates missingness to every pixel whose support overlaps a missing
+          pixel.
+        - ``'ignore'``: exclude missing pixels via normalized convolution
+          (:func:`~convster.filters.gaussian.bpgaussian`), preserving signal
+          mass at valid boundaries.
+        - ``'fading'``: temporarily replace missing pixels with ``0.0`` before
+          filtering so signal smoothly fades toward zero near missing regions.
+        - ``'inpainting'``: fill missing pixels from their nearest valid
+          neighbors before filtering, decoupling boundary assumptions from the
+          filter kernel while preserving signal.
+        - ``None`` (default): legacy behavior controlled by ``replace_nan_with``.
+    nodata_mask : NDArray of bool, optional
+        Boolean mask with the same shape as ``data`` where ``True`` marks
+        missing/no-data pixels. Combined with ``np.isnan(data)`` for floating
+        inputs when ``nodata_handling`` is set.
+    return_mask : bool, default=False
+        If ``True``, return ``(filtered_data, out_missing_mask)`` where
+        ``out_missing_mask`` is a boolean array marking pixels that are missing
+        in the filtered output.
 
     Returns
     -------
-    NDArray
-        The filtered (and optionally rescaled) array with NaNs restored if applicable.
+    NDArray or tuple[NDArray, NDArray]
+        The filtered (and optionally rescaled) array with NaNs restored if
+        applicable, or ``(filtered_data, out_missing_mask)`` when
+        ``return_mask=True``.
 
     Notes
     -----
@@ -770,56 +835,196 @@ def _filter_data(data: NDArray,
            [       nan, 2.85862763, 3.7419668 ],
            [2.27905522, 3.62953263, 4.84767823]])
     """
-    # check if nan exists
-    if np.isnan(np.sum(data)) and replace_nan_with is None:
-        if img_filter == gaussian:  # only warn for gaussian
-            warnings.warn(
-                f"Raster array has NaN - this will crop areas where the given "
-                "function encounters NaNs. If needed: Set a replacement value "
-                f"for NaNs ({replace_nan_with=})")
-    # create a mask for NaN values (for restoring later)
-    nan_mask = np.isnan(data)
-    # replace nan with a provided value
-    if replace_nan_with is not None:
-        data = np.nan_to_num(data, nan=replace_nan_with)
-    # apply the filter if one is chosen
-    if img_filter is not None:
-        if filter_output_range is None and as_dtype is not None:
-            warnings.warn(
-                f"We are applying the filter {img_filter} and convert the "
-                f"resulting output to {as_dtype} without knowing the range of "
-                "the data produced by the filter. Rescaling to another data "
-                "type is likely to produce unexpected results if the input "
-                "range is unknown (e.g. if the filter outputs floats then the "
-                "entire range of float is used as input range, which is not "
-                "what you want if the filter produces values only in the range "
-                "[0, 1], for example. Please set the filter output range with "
-                "`filter_output_range` to avoid unpleasant surprises."
-            )
-        filter_params = filter_params or dict()
-        if img_filter in (gaussian, bpgaussian):
-            if np.issubdtype(data.dtype, np.integer) and \
-                    filter_params.get('preserve_range', None) is None:
-                # the gaussian filter will rescale the input
+    mode = _normalize_nodata_handling(nodata_handling)
+    if mode is None and nodata_mask is None:
+        # Legacy path preserved unchanged for full backward compatibility
+        if np.isnan(np.sum(data)) and replace_nan_with is None:
+            if img_filter == gaussian:  # only warn for gaussian
                 warnings.warn(
-                    "A gaussian filter will be applied to data of type int. "
-                    "The gaussian filter will first rescale the data to "
-                    "floats ([0,1] for uints and [-1,1] for ints), thus the "
-                    "output will be of a different data type and scale. "
-                    "To avoid this set `filter_params['preserve_range']=True`"
+                    f"Raster array has NaN - this will crop areas where the given "
+                    "function encounters NaNs. If needed: Set a replacement value "
+                    f"for NaNs ({replace_nan_with=})")
+        # create a mask for NaN values (for restoring later)
+        nan_mask = np.isnan(data)
+        # replace nan with a provided value
+        if replace_nan_with is not None:
+            data = np.nan_to_num(data, nan=replace_nan_with)
+        # apply the filter if one is chosen
+        if img_filter is not None:
+            if filter_output_range is None and as_dtype is not None:
+                warnings.warn(
+                    f"We are applying the filter {img_filter} and convert the "
+                    f"resulting output to {as_dtype} without knowing the range of "
+                    "the data produced by the filter. Rescaling to another data "
+                    "type is likely to produce unexpected results if the input "
+                    "range is unknown (e.g. if the filter outputs floats then the "
+                    "entire range of float is used as input range, which is not "
+                    "what you want if the filter produces values only in the range "
+                    "[0, 1], for example. Please set the filter output range with "
+                    "`filter_output_range` to avoid unpleasant surprises."
                 )
-        _data = _apply_filter(data, img_filter, **filter_params)
+            filter_params = filter_params or dict()
+            if img_filter in (gaussian, bpgaussian):
+                if np.issubdtype(data.dtype, np.integer) and \
+                        filter_params.get('preserve_range', None) is None:
+                    # the gaussian filter will rescale the input
+                    warnings.warn(
+                        "A gaussian filter will be applied to data of type int. "
+                        "The gaussian filter will first rescale the data to "
+                        "floats ([0,1] for uints and [-1,1] for ints), thus the "
+                        "output will be of a different data type and scale. "
+                        "To avoid this set `filter_params['preserve_range']=True`"
+                    )
+            _data = _apply_filter(data, img_filter, **filter_params)
+        else:
+            _data = data
+        # now we convert and optionally rescale
+        _data = convert_to_dtype(data=_data,
+                                 as_dtype=as_dtype,
+                                 in_range=filter_output_range,
+                                 out_range=output_range)
+        # restore NaNs to original positions (if possible)
+        if np.issubdtype(_data.dtype, np.floating):
+            _data[nan_mask] = np.nan
+        if return_mask:
+            out_missing = (
+                np.isnan(_data)
+                if np.issubdtype(_data.dtype, np.floating)
+                else np.zeros(_data.shape, dtype=bool)
+            )
+            return _data, out_missing
+        return _data
+
+    if mode is None:
+        raise ValueError(
+            "`nodata_mask` requires `nodata_handling` to be specified."
+        )
+    if replace_nan_with is not None:
+        raise ValueError(
+            "Cannot specify both `nodata_handling` and `replace_nan_with`. "
+            "Use `nodata_handling` alone."
+        )
+
+    _filter_params = dict(filter_params) if filter_params is not None else dict()
+    if mode == "ignore" and img_filter is not None and img_filter not in (gaussian, bpgaussian):
+        raise ValueError(
+            "nodata_handling='ignore' is only supported with "
+            "`skimage.filters.gaussian` or `convster.filters.bpgaussian`."
+        )
+    if mode == "infection" and img_filter is bpgaussian:
+        raise ValueError(
+            "nodata_handling='infection' is incompatible with `bpgaussian`; "
+            "use `skimage.filters.gaussian` instead."
+        )
+
+    missing_mask = (
+        np.isnan(data)
+        if np.issubdtype(data.dtype, np.floating)
+        else np.zeros(data.shape, dtype=bool)
+    )
+    if nodata_mask is not None:
+        nodata_mask_arr = np.asarray(nodata_mask, dtype=bool)
+        if nodata_mask_arr.shape != data.shape:
+            raise ValueError(
+                f"`nodata_mask` shape {nodata_mask_arr.shape} does not match "
+                f"`data` shape {data.shape}."
+            )
+        missing_mask = missing_mask | nodata_mask_arr
+
+    _as_dtype = (
+        np.dtype(as_dtype)
+        if as_dtype is not None
+        else None
+    )
+
+    # All-missing fast path: avoid empty EDT / All-NaN slice / NaN-to-int cast warnings
+    if np.all(missing_mask):
+        _out_dtype = (
+            _as_dtype
+            if _as_dtype is not None
+            else (np.dtype(np.float64) if img_filter is not None else data.dtype)
+        )
+        if np.issubdtype(_out_dtype, np.floating):
+            _data = np.full(data.shape, np.nan, dtype=_out_dtype)
+        else:
+            _data = np.zeros(data.shape, dtype=_out_dtype)
+        out_missing = np.ones(data.shape, dtype=bool)
+        return (_data, out_missing) if return_mask else _data
+
+    # Promote to float64 while matching skimage.filters.gaussian range conventions
+    if (
+        img_filter in (gaussian, bpgaussian)
+        and np.issubdtype(data.dtype, np.integer)
+        and not _filter_params.get("preserve_range", False)
+    ):
+        work = np.asarray(img_as_float(data), dtype=np.float64).copy()
     else:
-        _data = data
-    # now we convert and optionally rescale
-    _data = convert_to_dtype(data=_data,
-                             as_dtype=as_dtype,
-                             in_range=filter_output_range,
-                             out_range=output_range)
-    # restore NaNs to original positions (if possible)
+        work = np.asarray(data, dtype=np.float64).copy()
+
+    work[missing_mask] = np.nan
+
+    if img_filter is not None:
+        if mode == "infection":
+            _filtered = _apply_filter(work, img_filter, **_filter_params)
+            out_missing = missing_mask | np.isnan(_filtered)
+        elif mode == "ignore":
+            _filtered = bpgaussian(work, **_filter_params)
+            out_missing = missing_mask | np.isnan(_filtered)
+        elif mode == "fading":
+            work_faded = np.where(missing_mask, 0.0, work)
+            _filtered = _apply_filter(work_faded, img_filter, **_filter_params)
+            out_missing = missing_mask | np.isnan(_filtered)
+        else:  # mode == "inpainting"
+            work_inpainted = _inpaint_nodata(work, missing_mask)
+            _filtered = _apply_filter(work_inpainted, img_filter, **_filter_params)
+            out_missing = missing_mask | np.isnan(_filtered)
+    else:
+        if mode == "fading":
+            _filtered = np.where(missing_mask, 0.0, work)
+        else:
+            _filtered = work
+        out_missing = missing_mask.copy()
+
+    _out_dtype = _as_dtype if _as_dtype is not None else (
+        _filtered.dtype if img_filter is not None else data.dtype
+    )
+
+    if np.all(out_missing):
+        if np.issubdtype(_out_dtype, np.floating):
+            _data = np.full(_filtered.shape, np.nan, dtype=_out_dtype)
+        else:
+            _data = np.zeros(_filtered.shape, dtype=_out_dtype)
+        return (_data, out_missing) if return_mask else _data
+
+    _to_convert = _filtered
+    if np.issubdtype(_out_dtype, np.integer):
+        if filter_output_range is not None:
+            lo = float(np.nanmin(filter_output_range))
+            hi = float(np.nanmax(filter_output_range))
+        else:
+            hi, lo = dtype_range(_out_dtype)
+        if np.any(out_missing):
+            _to_convert = np.where(out_missing, lo, _to_convert)
+        _to_convert = np.clip(_to_convert, lo, hi)
+
+    if _as_dtype is not None or output_range is not None:
+        _data = convert_to_dtype(
+            data=_to_convert,
+            as_dtype=_out_dtype,
+            in_range=filter_output_range,
+            out_range=output_range,
+        )
+    else:
+        _data = _to_convert.astype(_out_dtype, copy=False)
+
     if np.issubdtype(_data.dtype, np.floating):
-        _data[nan_mask] = np.nan
-    return _data
+        _data = _data.copy()
+        _data[out_missing] = np.nan
+    elif np.any(out_missing):
+        _data = _data.copy()
+        _data[out_missing] = 0
+
+    return (_data, out_missing) if return_mask else _data
 
 
 def _view_filtered(source: Source | str,
@@ -836,6 +1041,7 @@ def _view_filtered(source: Source | str,
                    output_range: tuple | None = None,
                    bands: list[Band | int] | None = None,
                    selector_band: Band | None = None,
+                   nodata_handling: str | None = None,
                    ) -> dict:
     """
     Extract a view from a source file and apply filtering and rescaling.
@@ -870,6 +1076,11 @@ def _view_filtered(source: Source | str,
         Bands to load from the source. Defaults to all available bands.
     selector_band : Band or None
         Band used to select regions for filtering and aggregation.
+    nodata_handling : {'infection', 'ignore', 'fading', 'inpainting'} or None, optional
+        Strategy for handling missing (masked or NaN) pixels during filtering.
+        When provided, each band's raster mask is read via
+        :meth:`~riogrande.io.models.Band.get_mask_reader` and the resulting
+        validity mask for ``inner_view`` is returned under ``'mask'``.
 
     Returns
     -------
@@ -878,12 +1089,15 @@ def _view_filtered(source: Source | str,
 
         - ``'data'``: maps band indices to filtered arrays corresponding to `inner_view`
         - ``'view'``: the `inner_view` tuple representing the returned region
+        - ``'mask'``: uint8 validity mask (``255`` valid, ``0`` masked) for
+          ``inner_view``, included when ``nodata_handling`` is not ``None``.
 
     See Also
     --------
     :func:`_view_data` : Load a view from a source without filtering.
     :func:`_filter_data` : Apply a filter and rescale the resulting data.
     """
+    nodata_mode = _normalize_nodata_handling(nodata_handling)
     data_views = _view_data(source=source,
                             bands=bands,
                             view=view,
@@ -893,9 +1107,10 @@ def _view_filtered(source: Source | str,
 
     if selector_band is not None:
         selector_data = selector_band.load_block(view=view)['data']
-        selectors = np.unique(selector_data, ).tolist()
-        if np.nan in selectors:
-            selectors.remove(np.nan)
+        selectors = [
+            val for val in np.unique(selector_data).tolist()
+            if not (isinstance(val, (float, np.floating)) and np.isnan(val))
+        ]
     else:
         selectors = [0, ]
         selector_data = np.zeros(shape=(view[3], view[2]), dtype=np.uint8)
@@ -906,36 +1121,120 @@ def _view_filtered(source: Source | str,
     else:
         _as_dtype = as_dtype
 
+    rel_view = relative_view(view, inner_view)
     filtered_datas = {}
+    inner_missing_masks: list[NDArray] = []
+    view_window = view_to_window(view) if nodata_mode is not None else None
+
     for band, data_view in data_views.items():
-        # We need to use the same no data for the filtering as defined in the views
-        _nodata = 0
-        dv_dtype = data_view['data'].dtype
-        if np.issubdtype(dv_dtype, np.floating):
-            _nodata = np.nan
+        if nodata_mode is None:
+            # We need to use the same no data for the filtering as defined in the views
+            _nodata = 0
+            dv_dtype = data_view['data'].dtype
+            if np.issubdtype(dv_dtype, np.floating):
+                _nodata = np.nan
 
-        _filtered_data = np.zeros(shape=(view[3], view[2]), dtype=_as_dtype)
+            _filtered_data = np.zeros(shape=(view[3], view[2]), dtype=_as_dtype)
 
-        for select in selectors:
-            _selector = np.where(selector_data == select, True, False)
-            select_data_view = np.where(_selector, data_view['data'], _nodata)
+            for select in selectors:
+                _selector = np.where(selector_data == select, True, False)
+                select_data_view = np.where(_selector, data_view['data'], _nodata)
 
-            _part_filtered_data = _filter_data(
-                data=select_data_view,
-                replace_nan_with=replace_nan_with,
-                img_filter=img_filter,
-                filter_params=filter_params,
-                filter_output_range=filter_output_range,
-                as_dtype=as_dtype,
-                output_range=output_range)
-            _filtered_data += np.where(_selector, _part_filtered_data, 0)
-        # only keep the inner view
-        filtered_datas[band.get_bidx()] = np.copy(
-            get_view(_filtered_data,
-                     relative_view(view, inner_view)
-                     )
-        )
-    return dict(data=filtered_datas, view=inner_view)
+                _part_filtered_data = _filter_data(
+                    data=select_data_view,
+                    replace_nan_with=replace_nan_with,
+                    img_filter=img_filter,
+                    filter_params=filter_params,
+                    filter_output_range=filter_output_range,
+                    as_dtype=as_dtype,
+                    output_range=output_range)
+                _filtered_data += np.where(_selector, _part_filtered_data, 0)
+            # only keep the inner view
+            filtered_datas[band.get_bidx()] = np.copy(
+                get_view(_filtered_data, rel_view)
+            )
+        else:
+            with band.get_mask_reader()() as read_mask:
+                raw_mask = read_mask(window=view_window)
+            band_missing = raw_mask == 0
+
+            if selector_band is None:
+                _filtered_data, _out_missing = _filter_data(
+                    data=data_view['data'],
+                    replace_nan_with=replace_nan_with,
+                    img_filter=img_filter,
+                    filter_params=filter_params,
+                    filter_output_range=filter_output_range,
+                    as_dtype=as_dtype,
+                    output_range=output_range,
+                    nodata_handling=nodata_mode,
+                    nodata_mask=band_missing,
+                    return_mask=True,
+                )
+            else:
+                _out_missing = np.ones(shape=(view[3], view[2]), dtype=bool)
+                _filtered_data = None
+                for select in selectors:
+                    _selector = selector_data == select
+                    _part_filtered, _part_missing = _filter_data(
+                        data=data_view['data'],
+                        replace_nan_with=replace_nan_with,
+                        img_filter=img_filter,
+                        filter_params=filter_params,
+                        filter_output_range=filter_output_range,
+                        as_dtype=as_dtype,
+                        output_range=output_range,
+                        nodata_handling=nodata_mode,
+                        nodata_mask=band_missing | ~_selector,
+                        return_mask=True,
+                    )
+                    if _filtered_data is None:
+                        fill_val = (
+                            np.nan
+                            if np.issubdtype(_part_filtered.dtype, np.floating)
+                            else 0
+                        )
+                        _filtered_data = np.full(
+                            shape=(view[3], view[2]),
+                            fill_value=fill_val,
+                            dtype=_part_filtered.dtype,
+                        )
+                    _filtered_data[_selector] = _part_filtered[_selector]
+                    _out_missing[_selector] = _part_missing[_selector]
+                if _filtered_data is None:
+                    fallback_dtype = (
+                        np.dtype(_as_dtype)
+                        if _as_dtype is not None
+                        else (
+                            np.dtype(np.float64)
+                            if img_filter is not None
+                            else data_view['data'].dtype
+                        )
+                    )
+                    fill_val = (
+                        np.nan
+                        if np.issubdtype(fallback_dtype, np.floating)
+                        else 0
+                    )
+                    _filtered_data = np.full(
+                        shape=(view[3], view[2]),
+                        fill_value=fill_val,
+                        dtype=fallback_dtype,
+                    )
+
+            filtered_datas[band.get_bidx()] = np.copy(
+                get_view(_filtered_data, rel_view)
+            )
+            inner_missing_masks.append(
+                np.copy(get_view(_out_missing, rel_view))
+            )
+
+    result = dict(data=filtered_datas, view=inner_view)
+    if nodata_mode is not None and inner_missing_masks:
+        # GDAL RFC 15 dataset mask convention: valid if any band is valid
+        combined_valid = np.logical_or.reduce([~m for m in inner_missing_masks])
+        result['mask'] = np.where(combined_valid, np.uint8(255), np.uint8(0))
+    return result
 
 
 def view_blurred(source: str,

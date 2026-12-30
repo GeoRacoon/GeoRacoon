@@ -874,6 +874,155 @@ class Source:
         """
         return core.load_block(source=str(self.path), view=view, scaling_params=scaling_params, **tags)
 
+    def apply_filter(
+        self,
+        output_file: str | Path,
+        block_size: tuple[int, int] | None = None,
+        bands: list[Band] | None = None,
+        img_filter: Callable | None = None,
+        filter_params: dict | None = None,
+        nodata_handling: str | None = "ignore",
+        data_in_range: None | NDArray | Any = None,
+        data_as_dtype: type | str | None = None,
+        data_output_range: None | NDArray | Any = None,
+        filter_output_range: tuple | None = None,
+        output_dtype: type | str | None = None,
+        output_range: tuple | None = None,
+        selector_band: Band | None = None,
+        output_params: dict | None = None,
+        verbose: bool = False,
+        **params,
+    ) -> Source:
+        """
+        Apply a spatial filter to this source using its raster mask for no-data handling.
+
+        Delegates to :func:`convster.parallel.apply_filter` while inferring
+        dtype and range defaults from this source's profile so both integer
+        (masked) and floating-point rasters work without manual preprocessing.
+
+        Parameters
+        ----------
+        output_file : str or Path
+            Path where the filtered GeoTIFF will be written.
+        block_size : tuple of int, optional
+            Block size ``(width, height)`` in pixels. Defaults to
+            ``(min(width, 500), min(height, 500))``.
+        bands : list of Band, optional
+            Specific bands to filter. Defaults to all bands in this source
+            using the source's dataset mask.
+        img_filter : callable, optional
+            Filter function to apply (defaults to :func:`skimage.filters.gaussian`).
+        filter_params : dict, optional
+            Keyword arguments passed to ``img_filter`` (e.g. ``{'sigma': 2.0}``).
+        nodata_handling : {'infection', 'ignore', 'fading', 'inpainting'} or None, default='ignore'
+            Strategy for handling missing/no-data pixels during filtering:
+
+            - ``'infection'``: keep missing pixels as ``np.nan`` so missingness
+              spreads over the filter footprint.
+            - ``'ignore'``: normalized border-preserving Gaussian filtering.
+            - ``'fading'``: replace missing pixels with ``0.0`` before filtering.
+            - ``'inpainting'``: fill missing pixels from nearest valid neighbors
+              before filtering.
+            - ``None``: disable mask-aware no-data handling (legacy behavior).
+        data_in_range : array-like, optional
+            Input range for optional pre-filter rescaling.
+        data_as_dtype : type or str, optional
+            Dtype to convert loaded blocks to before filtering. Defaults to
+            ``None`` (keep native source dtype).
+        data_output_range : array-like, optional
+            Output range for optional pre-filter rescaling.
+        filter_output_range : tuple, optional
+            Expected value range returned by ``img_filter``. When ``None``,
+            automatically inferred for Gaussian filters on integer inputs
+            (``(0.0, 1.0)`` for unsigned, ``(-1.0, 1.0)`` for signed integers
+            when ``preserve_range`` is falsy and the output dtype is integer).
+        output_dtype : type or str, optional
+            Output raster dtype. Defaults to the source's native dtype.
+        output_range : tuple, optional
+            Target range to rescale filtered values into.
+        selector_band : Band, optional
+            Optional categorical band restricting filtering per category.
+        output_params : dict, optional
+            Extra output parameters forwarded to :func:`convster.parallel.apply_filter`.
+        verbose : bool, default=False
+            If ``True``, print progress information.
+        **params
+            Additional keyword arguments forwarded to
+            :func:`convster.parallel.apply_filter` (e.g. ``n_jobs``,
+            ``start_method``, ``compress``).
+
+        Returns
+        -------
+        Source
+            A :class:`Source` instance pointing to the written filtered raster.
+        """
+        from skimage.filters import gaussian
+        from convster.filters.gaussian import bpgaussian
+        from convster.parallel import apply_filter as _parallel_apply_filter
+
+        profile = self.import_profile()
+        if block_size is None:
+            block_size = (
+                min(int(profile["width"]), 500),
+                min(int(profile["height"]), 500),
+            )
+        if img_filter is None:
+            img_filter = gaussian
+        _filter_params = dict(filter_params) if filter_params is not None else dict()
+
+        if bands is None:
+            bands = self.get_bands()
+            for band in bands:
+                band.set_mask_reader("source")
+
+        native_dtype = np.dtype(profile["dtype"])
+        if output_dtype is not None:
+            resolved_out_dtype = np.dtype(output_dtype)
+        elif output_params is not None and output_params.get("as_dtype") is not None:
+            resolved_out_dtype = np.dtype(output_params["as_dtype"])
+        else:
+            resolved_out_dtype = native_dtype
+        effective_in_dtype = (
+            np.dtype(data_as_dtype) if data_as_dtype is not None else native_dtype
+        )
+
+        resolved_filter_output_range = filter_output_range
+        if (
+            resolved_filter_output_range is None
+            and img_filter in (gaussian, bpgaussian)
+            and not _filter_params.get("preserve_range", False)
+            and np.issubdtype(effective_in_dtype, np.integer)
+            and (
+                np.issubdtype(resolved_out_dtype, np.integer)
+                or output_range is not None
+            )
+        ):
+            if np.issubdtype(effective_in_dtype, np.unsignedinteger):
+                resolved_filter_output_range = (0.0, 1.0)
+            else:
+                resolved_filter_output_range = (-1.0, 1.0)
+
+        out_path = _parallel_apply_filter(
+            source=self,
+            output_file=str(output_file),
+            block_size=block_size,
+            bands=bands,
+            data_in_range=data_in_range,
+            data_as_dtype=data_as_dtype,
+            data_output_range=data_output_range,
+            img_filter=img_filter,
+            filter_params=_filter_params,
+            filter_output_range=resolved_filter_output_range,
+            output_dtype=resolved_out_dtype,
+            output_range=output_range,
+            selector_band=selector_band,
+            verbose=verbose,
+            output_params=output_params,
+            nodata_handling=nodata_handling,
+            **params,
+        )
+        return Source(path=out_path, ns=self._ns)
+
 
 # noinspection PyArgumentList
 @dataclass
@@ -1692,3 +1841,92 @@ class Band:
         """
         bidx = self.get_bidx(match=match)
         return self.source.load_block(view=view, scaling_params=scaling_params, indexes=bidx)
+
+    def apply_filter(
+        self,
+        output_file: str | Path,
+        block_size: tuple[int, int] | None = None,
+        img_filter: Callable | None = None,
+        filter_params: dict | None = None,
+        nodata_handling: str | None = "ignore",
+        data_in_range: None | NDArray | Any = None,
+        data_as_dtype: type | str | None = None,
+        data_output_range: None | NDArray | Any = None,
+        filter_output_range: tuple | None = None,
+        output_dtype: type | str | None = None,
+        output_range: tuple | None = None,
+        selector_band: Band | None = None,
+        output_params: dict | None = None,
+        verbose: bool = False,
+        **params,
+    ) -> Band:
+        """
+        Apply a spatial filter to this band using its configured mask reader.
+
+        Delegates to :meth:`Source.apply_filter` restricted to ``[self]``,
+        preserving this band's mask configuration (set via
+        :meth:`set_mask_reader`).
+
+        Parameters
+        ----------
+        output_file : str or Path
+            Path where the single-band filtered GeoTIFF will be written.
+        block_size : tuple of int, optional
+            Block size ``(width, height)`` in pixels. Defaults to
+            ``(min(width, 500), min(height, 500))``.
+        img_filter : callable, optional
+            Filter function to apply (defaults to :func:`skimage.filters.gaussian`).
+        filter_params : dict, optional
+            Keyword arguments passed to ``img_filter`` (e.g. ``{'sigma': 2.0}``).
+        nodata_handling : {'infection', 'ignore', 'fading', 'inpainting'} or None, default='ignore'
+            Strategy for handling missing/no-data pixels during filtering
+            (``'infection'``, ``'ignore'``, ``'fading'``, ``'inpainting'``, or
+            ``None``).
+        data_in_range : array-like, optional
+            Input range for optional pre-filter rescaling.
+        data_as_dtype : type or str, optional
+            Dtype to convert loaded blocks to before filtering.
+        data_output_range : array-like, optional
+            Output range for optional pre-filter rescaling.
+        filter_output_range : tuple, optional
+            Expected value range returned by ``img_filter``.
+        output_dtype : type or str, optional
+            Output raster dtype. Defaults to the parent source's native dtype.
+        output_range : tuple, optional
+            Target range to rescale filtered values into.
+        selector_band : Band, optional
+            Optional categorical band restricting filtering per category.
+        output_params : dict, optional
+            Extra output parameters forwarded to :func:`convster.parallel.apply_filter`.
+        verbose : bool, default=False
+            If ``True``, print progress information.
+        **params
+            Additional keyword arguments forwarded to
+            :func:`convster.parallel.apply_filter` (e.g. ``n_jobs``,
+            ``start_method``, ``compress``).
+
+        Returns
+        -------
+        Band
+            The filtered :class:`Band` (band index 1) of the written output
+            :class:`Source`.
+        """
+        out_source = self.source.apply_filter(
+            output_file=output_file,
+            block_size=block_size,
+            bands=[self],
+            img_filter=img_filter,
+            filter_params=filter_params,
+            nodata_handling=nodata_handling,
+            data_in_range=data_in_range,
+            data_as_dtype=data_as_dtype,
+            data_output_range=data_output_range,
+            filter_output_range=filter_output_range,
+            output_dtype=output_dtype,
+            output_range=output_range,
+            selector_band=selector_band,
+            output_params=output_params,
+            verbose=verbose,
+            **params,
+        )
+        return out_source.get_band(bidx=1)
