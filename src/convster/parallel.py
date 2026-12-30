@@ -10,6 +10,7 @@ of filters on a tif
 """
 from __future__ import annotations
 
+import math
 import warnings
 
 import numpy as np
@@ -34,13 +35,16 @@ from riogrande.timing import TimedTask
 from riogrande.prepare import create_views
 from riogrande.parallel import runner_call
 
+from skimage.filters import gaussian
+
 from .processing import (
     view_blurred,
     view_entropy,
     _view_filtered,
-    view_interaction
+    view_interaction,
+    _normalize_nodata_handling,
 )
-from .filters.gaussian import compatible_border_size
+from .filters.gaussian import bpgaussian, compatible_border_size
 
 
 def _combine_blurred_categories(output_params: dict, blur_q: Queue) -> TimedTask:
@@ -127,32 +131,37 @@ def _combine_blurred_categories(output_params: dict, blur_q: Queue) -> TimedTask
         if output_params.pop('bigtiff', False):
             profile['BIGTIFF'] = 'YES'
         verbose = output_params.get('verbose', False)
-        with rio.open(output_file, 'w', **profile) as dst:
-            while True:
-                output = blur_q.get()
-                signal = output.get('signal', None)
-                if signal:
-                    if signal == "kill":
-                        # print(f"\n\nClosing: {output_file}\n\n")
-                        break
-                categories_data = output.pop('data')
-                inner_view = copy(output.pop('view'))
-                # load block tif
-                # get the relevant block (i.e. remove borders)
-                # write to output file
-                w = view_to_window(inner_view)
-                for bidx, (band, data) in enumerate(categories_data.items(),
-                                                    start=1):
-                    # NOTE: downside of this is that we set the tags
-                    #       every time, unfortunately, in the FINALIZE_TASK
-                    #       we do not have the bidx
-                    write_band(src=dst, bidx=bidx, data=data.astype(as_dtype), window=w,
-                               category=band)
-                    # NOTE: we might want to keep the description unchanged:
-                    dst.set_band_description(bidx, f'LC_{band}')
-                if verbose:
-                    print(f"Wrote out bands for blurred block {inner_view=}")
-                timer.new_lab()
+        with rio.Env(GDAL_TIFF_INTERNAL_MASK=True):
+            with rio.open(output_file, 'w', **profile) as dst:
+                while True:
+                    output = blur_q.get()
+                    signal = output.get('signal', None)
+                    if signal:
+                        if signal == "kill":
+                            # print(f"\n\nClosing: {output_file}\n\n")
+                            break
+                    categories_data = output.pop('data')
+                    inner_view = copy(output.pop('view'))
+                    block_mask = output.pop('mask', None)
+                    # load block tif
+                    # get the relevant block (i.e. remove borders)
+                    # write to output file
+                    w = view_to_window(inner_view)
+                    for bidx, (band, data) in enumerate(categories_data.items(),
+                                                        start=1):
+                        # NOTE: downside of this is that we set the tags
+                        #       every time, unfortunately, in the FINALIZE_TASK
+                        #       we do not have the bidx
+                        out_arr = data if data.dtype == as_dtype else data.astype(as_dtype)
+                        write_band(src=dst, bidx=bidx, data=out_arr, window=w,
+                                   category=band)
+                        # NOTE: we might want to keep the description unchanged:
+                        dst.set_band_description(bidx, f'LC_{band}')
+                    if block_mask is not None:
+                        dst.write_mask(block_mask, window=w)
+                    if verbose:
+                        print(f"Wrote out bands for blurred block {inner_view=}")
+                    timer.new_lab()
         # print(f"\n\n########\n\nProfile")
     return timer
 
@@ -1312,6 +1321,7 @@ def apply_filter(source: str | Source,
                  selector_band: Band | None = None,
                  verbose: bool = False,
                  output_params: None | dict = None,
+                 nodata_handling: str | None = None,
                  **params
                  ) -> str:
     """
@@ -1340,6 +1350,7 @@ def apply_filter(source: str | Source,
         Output range for data rescaling after conversion to `data_as_dtype`.
     replace_nan_with : int or float, optional
         Value used to replace NaNs in the input before filtering.
+        Cannot be combined with ``nodata_handling``.
     img_filter : callable, optional
         Filter function to apply to the data (e.g., `skimage.filters.gaussian`).
     filter_params : dict, optional
@@ -1361,6 +1372,20 @@ def apply_filter(source: str | Source,
         - **bigtiff** : bool, whether to create a BIGTIFF for >4GB files
 
           .. note:: This may become standard at a later point
+    nodata_handling : {'infection', 'ignore', 'fading', 'inpainting'} or None, optional
+        Strategy for handling missing (masked or NaN) pixels during filtering.
+        When set, the source/band mask is read automatically and an internal
+        dataset mask is written to ``output_file``:
+
+        - ``'infection'``: keep missing pixels as ``np.nan`` so missingness
+          expands across the filter kernel footprint.
+        - ``'ignore'``: apply normalized border-preserving Gaussian filtering
+          (:func:`~convster.filters.gaussian.bpgaussian`).
+        - ``'fading'``: substitute ``0.0`` for missing pixels before filtering
+          so signal fades toward zero near missing regions.
+        - ``'inpainting'``: fill missing pixels from their nearest valid
+          neighbors prior to filtering.
+        - ``None`` (default): preserve legacy behavior.
     verbose : bool, default=False
         Print progress and debug information.
     **params
@@ -1392,6 +1417,24 @@ def apply_filter(source: str | Source,
     :func:`extract_categories` : Extract per-category maps with optional filtering.
     :func:`compute_entropy` : Compute spatial entropy of categorical bands.
     """
+    _nodata_mode = _normalize_nodata_handling(nodata_handling)
+    if _nodata_mode is not None:
+        if replace_nan_with is not None:
+            raise ValueError(
+                "Cannot specify both `nodata_handling` and `replace_nan_with`. "
+                "Use `nodata_handling` alone."
+            )
+        if _nodata_mode == "ignore" and img_filter is not None and img_filter not in (gaussian, bpgaussian):
+            raise ValueError(
+                "nodata_handling='ignore' is only supported with "
+                "`skimage.filters.gaussian` or `convster.filters.bpgaussian`."
+            )
+        if _nodata_mode == "infection" and img_filter is bpgaussian:
+            raise ValueError(
+                "nodata_handling='infection' is incompatible with `bpgaussian`; "
+                "use `skimage.filters.gaussian` instead."
+            )
+
     if isinstance(source, str):
         source = Source(path=source)
     with source.open() as src:
@@ -1413,10 +1456,9 @@ def apply_filter(source: str | Source,
         source = sources.pop()
 
     # prepare output params
-    if output_params is None:
-        output_params = dict()
+    output_params = dict(output_params) if output_params is not None else dict()
     _out_dtype = output_params.get('as_dtype', None)
-    if _out_dtype is not None and _out_dtype != output_dtype:
+    if _out_dtype is not None and np.dtype(_out_dtype) != np.dtype(output_dtype):
         raise ValueError(
             "Provided two different output dtypes:"
             f"{output_params['as_dtype']=} and {output_dtype=}"
@@ -1426,7 +1468,35 @@ def apply_filter(source: str | Source,
     # we pass indexes
     indexes = [band.get_bidx() for band in bands]
     profile = source.import_profile()
-    border = compatible_border_size(**filter_params)
+    if img_filter is None:
+        border = (0, 0)
+    else:
+        _filter_params = dict(filter_params) if filter_params is not None else dict()
+        if img_filter in (gaussian, bpgaussian) and 'sigma' not in _filter_params:
+            _filter_params['sigma'] = 1
+        border = compatible_border_size(**_filter_params)
+        if _nodata_mode == "inpainting":
+            # For square kernel support of half-width r = b - 1, any missing
+            # pixel q within Chebyshev distance r of a valid inner_view pixel p
+            # lies at Euclidean distance <= sqrt(2) * r from p. By the triangle
+            # inequality, q's nearest valid neighbor under Euclidean EDT lies
+            # within coordinate offset <= r + floor(sqrt(2) * r) of p (+1
+            # safety margin matching compatible_border_size). Cap each axis to
+            # create_views' in-bounds limit so views never clip past [0, size].
+            new_border = []
+            for b, sz, vs in zip(border, (width, height), block_size):
+                r = max(0, b - 1)
+                inpaint_b = r + math.isqrt(2 * r * r) + 1
+                rem = sz % vs
+                n_full = (sz - rem) // vs
+                if n_full == 0 or (n_full == 1 and rem == 0):
+                    safe_max = 0
+                elif n_full == 1:
+                    safe_max = min(rem, vs // 2)
+                else:
+                    safe_max = vs
+                new_border.append(max(b, min(inpaint_b, safe_max)))
+            border = tuple(new_border)
     if verbose:
         print(f"The resulting border size is {border=} pixels")
 
@@ -1463,6 +1533,7 @@ def apply_filter(source: str | Source,
                        as_dtype=output_dtype,
                        output_range=output_range,
                        selector_band=selector_band,
+                       nodata_handling=_nodata_mode,
                        )
         block_params.append(bparams)
     # ###

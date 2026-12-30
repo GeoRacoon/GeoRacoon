@@ -211,9 +211,12 @@ def bpgaussian(data: NDArray, **filter_params) -> NDArray:
     _data_binary = np.where(np.isnan(data), 0.0, 1.0)
     _data_binary_blurred = gaussian(image=_data_binary, **filter_params)
 
-    _blurred_data = np.divide(_data_nonnan_blurred, _data_binary_blurred,
-                              out=np.full(data.shape, np.nan),
-                              where=~np.isnan(data))
+    _blurred_data = np.divide(
+        _data_nonnan_blurred,
+        _data_binary_blurred,
+        out=np.full(data.shape, np.nan),
+        where=(~np.isnan(data)) & (_data_binary_blurred > 0),
+    )
     return _blurred_data
 
 
